@@ -2,7 +2,6 @@ package agu
 
 import chisel3._
 import chisel3.util._
-import midas.targetutils.SynthesizePrintf
 
 
 
@@ -21,7 +20,6 @@ class LayerRouter(params: AGUParams2, nInputs: Int, nOutputs: Int, outputSize : 
         //    (math.pow(2, bits)-1).toInt
     }
     val routerRegBitsNeeded = log2Ceil(NULL_ROUTE) + 1
-    println(s"layerrouter regBit $routerRegBitsNeeded")
     
     val io = IO(new Bundle{
         val inputs = Input(Vec(nInputs, UInt(bitwidth.W)))

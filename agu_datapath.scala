@@ -4,7 +4,6 @@ import chisel3._
 //import chisel3.stage.{ChiselStage, ChiselGeneratorAnnotation}
 import chisel3.util._
 import firrtl.options.TargetDirAnnotation
-import midas.targetutils.SynthesizePrintf
 
 class AGUDatapath(params: AGUParams2, nLoopRegs : Int, nConstRegs: Int, nLayers: Int, maxVarOutputs: Int, maxOffsetBitWidth: Int) extends Module
 {
@@ -19,7 +18,6 @@ class AGUDatapath(params: AGUParams2, nLoopRegs : Int, nConstRegs: Int, nLayers:
             //    (math.pow(2, bits)-1).toInt
     }
     val routerRegBitsNeeded = log2Ceil(NULL_ROUTE) + 1
-     println(s"datapath regBit $routerRegBitsNeeded")
     val bitwidth = 32
    // val totalFuncUnits = nAddUnits + nMultUnits + nPassthru + params.nSub
     val io = IO(new Bundle{
@@ -134,8 +132,6 @@ class AGUDatapath(params: AGUParams2, nLoopRegs : Int, nConstRegs: Int, nLayers:
 
         for (j <- 0 until params.GetRoutingInputsLayer(i))
         {
-            println(j)
-            println(router.routing.length, io.RoutingConfigIn(i).length)
             router.routing(j) := io.RoutingConfigIn(i)(j)
         }
 
