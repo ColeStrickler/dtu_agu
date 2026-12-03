@@ -8,7 +8,6 @@ import chisel3.util._
 
 case class UnrolledInitBundle(params: AGUParams2, maxOffsetBitWidth: Int) extends Bundle
 {
-    val OutStmtStart = Output(UInt(log2Ceil(params.maxOutStatements).W))
     val RegInitValues = Output(Vec(params.nLoopRegs, UInt(maxOffsetBitWidth.W)))
 }
 
@@ -74,7 +73,7 @@ class UnrollUnit(params: AGUParams2, maxOffsetBitWidth: Int) extends Module
         using the magic numbers
     */
     val UnrollSegments = VecInit(
-        (0 until params.nLoopRegs).map { unitIdx =>
+        (0 until params.nLoopRegs - 1).map { unitIdx =>
             val unroll_seg = Module(new UnrollSegment32(unitIdx, maxOffsetBitWidth)) 
             val uio = unroll_seg.io
             uio
@@ -93,13 +92,19 @@ class UnrollUnit(params: AGUParams2, maxOffsetBitWidth: Int) extends Module
     */
     val last = (params.nLoopRegs - 1)
     val singleLoop = (io.nForLoopsActive === 1.U)
-    io.UnrolledInit.bits.OutStmtStart := UnrollSegments(last).remainder // this is currently giving us error
-    io.UnrolledInit.bits.RegInitValues(last) := UnrollSegments(last).index.bits
-    UnrollSegments(last).inValue.bits := Mux(singleLoop,  i_RegValue, UnrollSegments(last - 1).remainder)
-    UnrollSegments(last).inValue.valid := Mux(singleLoop, i_Reg, UnrollSegments(last - 1).index.valid)
-    UnrollSegments(last).magic := io.MagicNumbers(last)
-    UnrollSegments(last).rst := io.UnrolledInit.fire
-    IndicesValidOut(last) := UnrollSegments(last).index.valid
+    // With one statement, the innermost stride is one. Its index is the
+    // remaining position itself; hold it until the complete result is accepted.
+    val innerInput = Mux(singleLoop, i_RegValue, UnrollSegments(last - 1).remainder)
+    val innerInputValid = Mux(singleLoop, i_Reg, UnrollSegments(last - 1).index.valid)
+    val innerIndex = Reg(UInt(maxOffsetBitWidth.W))
+    val innerValid = RegInit(false.B)
+    when (innerInputValid && !innerValid) {
+        innerIndex := innerInput
+        innerValid := true.B
+    }
+    when (io.UnrolledInit.fire || io.rstGlobal) { innerValid := false.B }
+    io.UnrolledInit.bits.RegInitValues(last) := innerIndex
+    IndicesValidOut(last) := innerValid
 
     val allLoopsUsed = (io.nForLoopsActive === params.nLoopRegs.U)
     io.UnrolledInit.bits.RegInitValues(0) := UnrollSegments(0).index.bits

@@ -39,7 +39,6 @@ case class LayerConfig(
 
 case class AGUParams2
 (
-    maxOutStatements: Int = 2,
     val layerCfgs: Seq[LayerConfig] = Seq(
         LayerConfig(2,4,2,4),
         LayerConfig(2,2,1,4),
@@ -154,20 +153,9 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         /*
             General configuration 
         */
-        val nOutStatements = RegInit(1.U(log2Ceil(params.maxOutStatements+1).W))
-        val usedOutStatements = RegInit(0.U(log2Ceil(params.maxOutStatements+1).W))
-        val outStatementsPerCond = RegInit(0.U(log2Ceil(params.maxOutStatements+1).W))
-       // val zeroOutStatements = RegInit(VecInit(Seq.fill(params.maxOutStatements)(false.B)))
-
         val useDataDependency = RegInit(false.B)
 
 
-        // maybe parameterize these later
-        val outSelCondCode = RegInit(0.U(log2Ceil(11).W))
-        val outSelCondIndices = RegInit(VecInit(Seq.fill(params.nLoopRegs)(0.U(log2Ceil(params.nLoopRegs).W))))
-
-
-        //val outSelUseEvenCond = RegInit(false.B)
         val usedForLoops = RegInit(1.U(log2Ceil(params.nLoopRegs).W))
         val config_reset = RegInit(false.B)
 
@@ -184,6 +172,18 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         val metadataStreamPhysAddr = RegInit(VecInit(Seq.fill(params.nDataDependent)(0.U(47.W))))
         val metadataStreamIndex = RegInit(VecInit(Seq.fill(params.nDataDependent)(0.U(log2Ceil(params.nLoopRegs).W))))
 
+
+
+        val sparseLoopIncrements = RegInit(VecInit(Seq.fill(16)(VecInit(Seq.fill(params.nLoopRegs)(0.U(4.W))))))
+        val nExtractDesc = sparseLoopIncrements.length
+        // Pending unroll metadata is separate from the request currently generating addresses.
+        val composedDescriptorValid = RegInit(VecInit(Seq.fill(nExtractDesc)(false.B)))
+        val pendingIsComposed = RegEnable(io.reqIO.isComposed, false.B, io.reqIO.offsetAddrFromBase.fire)
+        composedDescriptorValid := Mux(io.reqIO.offsetAddrFromBase.fire, io.reqIO.extractionDescriptorsValid, composedDescriptorValid)
+        val activeIsComposed = RegInit(false.B)
+        val remainingDescriptors = RegInit(0.U(nExtractDesc.W))
+        val selectedPosition = PriorityEncoder(remainingDescriptors)
+        val remainingAfterLaunch = remainingDescriptors & (remainingDescriptors - 1.U)
 
 
 
@@ -222,7 +222,7 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
             We can cut the size of this in half if we set width of each register to log2ceil(totalFucncUnits)
             I also believe we can cut maxVarOutputs to 2
         */
-        val RoutingConfig = RegInit(VecInit(Seq.tabulate(params.maxOutStatements) { _ =>
+        val RoutingConfig = RegInit(VecInit(Seq.tabulate(1) { _ =>
             VecInit(
                 Seq.tabulate(params.nLayers + 1) { layer =>
                 val nUnits = params.GetMaxFuncUnits()
@@ -254,35 +254,37 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         val bytesPerCell = 1
         val totalRegSize = 0x1000
         val mmregBuf = ArrayBuffer[(Int, Seq[RegField])]()
-        for (i <- 0 until params.maxOutStatements) {
+        // Reserve exactly the routing banks implemented by the hardware.
+        for (i <- RoutingConfig.indices) {
             for (j <- 0 until params.nLayers+1) {
                 for (k <- 0 until params.GetMaxFuncUnits()) { // go ahead and map all, even unneeded
                     for (l <- 0 until params.maxVarOutputs)
                     {
-                        mmregBuf += (cell -> Seq(RegField(routerRegBitsNeeded, RoutingConfig(i)(j)(k)(l), RegFieldDesc("agurouting", "agurouting"))))
+                        val field = RegField(routerRegBitsNeeded, RoutingConfig(i)(j)(k)(l), RegFieldDesc("agurouting", "agurouting"))
+                        mmregBuf += (cell -> Seq(field))
                         cell += 1
                     }
                 }
             }
         }
         
-        val bytesUsedRouting = bytesPerCell*params.maxOutStatements*(params.nLayers+1)*params.GetMaxFuncUnits()*params.maxVarOutputs
+        val bytesUsedRouting = bytesPerCell*RoutingConfig.length*(params.nLayers+1)*params.GetMaxFuncUnits()*params.maxVarOutputs
         val reg_reset = ((0xf00) -> Seq(RegField(1, config_reset, RegFieldDesc("reset", "reset"))))
-        val usedOutStatementsReg = ((0xf01) -> Seq(RegField(8, usedOutStatements, RegFieldDesc("nOutStatements", "nOutStatements"))))
+        val usedOutStatementsReg = ((0xf01) -> Seq(RegField.r(8, 1.U(8.W), RegFieldDesc("nOutStatements", "nOutStatements"))))
         val usedForLoopsReg = ((0xf02) -> Seq(RegField(8, usedForLoops, RegFieldDesc("nForLoops", "nForLoops"))))
 
-        val outStatementsPerCondReg = ((0xf03) -> Seq(RegField(8, outStatementsPerCond, RegFieldDesc("outStatementsPerCond", "outStatementsPerCond"))))
+        val outStatementsPerCondReg = ((0xf03) -> Seq(RegField.r(8, 1.U(8.W), RegFieldDesc("outStatementsPerCond", "outStatementsPerCond"))))
         
   
-        val outSelCondCodeReg = ((0xf04) -> Seq(RegField(8, outSelCondCode, RegFieldDesc("outSelCondCode", "outSelCondCode"))))
-        for (i <- 0 until outSelCondIndices.length)
+        val outSelCondCodeReg = ((0xf04) -> Seq(RegField.r(8, 0.U(8.W), RegFieldDesc("outSelCondCode", "outSelCondCode"))))
+        for (i <- 0 until params.nLoopRegs)
         {
-            val outSelCondIdxReg = ((0xf05 + i) -> Seq(RegField(8, outSelCondIndices(i), RegFieldDesc("outSelCondIdx", "outSelCondIdx"))))
+            val outSelCondIdxReg = ((0xf05 + i) -> Seq(RegField(8)))
             mmregBuf += outSelCondIdxReg
         }
 
 
-        val regDataDependent = ((0xf05 + outSelCondIndices.length) -> Seq(RegField(8, useDataDependency, RegFieldDesc("useDataDependency", "useDataDependency"))))
+        val regDataDependent = ((0xf05 + params.nLoopRegs) -> Seq(RegField(8, useDataDependency, RegFieldDesc("useDataDependency", "useDataDependency"))))
         mmregBuf += regDataDependent
         
 
@@ -304,15 +306,25 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         val ConstantRegs =  RegInit(VecInit(Seq.fill(params.nConstRegs)(0.U(params.bitwidth.W))))
         val StrideRegs =    RegInit(VecInit(Seq.fill(params.nLoopRegs)(0.U(32.W))))
         val DataDependentReg = RegInit(0.U(maxOffsetBitWidth.W))
+        // LoopRegs holds the recovered slot-zero base throughout a composed request.
+        // Like the existing AGU registers, increment column zero is the innermost loop.
+        val generatedLoopIndices = Wire(Vec(params.nLoopRegs, UInt(params.bitwidth.W)))
+        val sparseCarry = Wire(Vec(params.nLoopRegs + 1, Bool()))
+        sparseCarry(0) := false.B
+        for (i <- 0 until params.nLoopRegs) {
+            val sum = (LoopRegs(i) +& sparseLoopIncrements(selectedPosition)(i)) + sparseCarry(i)
+            val wraps = sum >= LoopIncRegs(i)
+            sparseCarry(i + 1) := wraps && (i.U < usedForLoops)
+            val sparseIndex = Mux(wraps, sum - LoopIncRegs(i), sum)
+            generatedLoopIndices(i) := Mux(activeIsComposed,
+                Mux(i.U < usedForLoops, sparseIndex, 0.U), LoopRegs(i))
+        }
 
         // this will make a mux tree that will use the loop index to bring in the value
         for (i <- 0 until params.nConstArray)
         {
-            constArraySelected(i) := constArrayValues(i)(LoopRegs(constArrayIndexSelector(i)))
+            constArraySelected(i) := constArrayValues(i)(generatedLoopIndices(constArrayIndexSelector(i)))
         }
-
-
-
 
         /*
             probably want to do this better for power efficiency later on, maybe trigger on a write function to mmio register
@@ -324,7 +336,7 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
             --> we made a change here, haven't yet made sure it will work
         */
         val stride = RegInit(VecInit(Seq.fill(params.nLoopRegs)(0.U(32.W))))
-        stride(0) := outStatementsPerCond
+        stride(0) := 1.U
         for (i <- 1 until params.nLoopRegs)
         {
             stride(i) := stride(i-1) * LoopIncRegs(i-1)
@@ -426,6 +438,16 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         {
             mmregBuf += (((offsetMetadataStreamRegs + params.nDataDependent*bytesPerMetadataStream + i)  -> Seq(RegField(8, metadataStreamIndex(i), RegFieldDesc("metaDataStreamIndex", "metaDataStreamIndex")))))
         }
+        // One byte per increment, descriptor-major; the upper nibble is reserved.
+        val offsetSparseLoopIncrements = alignTo8(offsetMetadataStreamRegs + params.nDataDependent*(bytesPerMetadataStream + 1))
+        require(offsetSparseLoopIncrements + sparseLoopIncrements.length*params.nLoopRegs <= 0xf00,
+            "sparse loop increments overlap AGU control registers")
+        for (descriptor <- sparseLoopIncrements.indices; loop <- 0 until params.nLoopRegs)
+        {
+            mmregBuf += ((offsetSparseLoopIncrements + descriptor*params.nLoopRegs + loop) -> Seq(
+                RegField(4, sparseLoopIncrements(descriptor)(loop), RegFieldDesc("sparseLoopIncrement", "sparse loop index increment")),
+                RegField(4)))
+        }
    
 
 
@@ -448,13 +470,10 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         /*
             [Control Plane]
         */
-        val currentOutStatement = RegInit(0.U(8.W)) // which out statement do we send down the pipeline
-        
-        val readyNewGen = Wire(Bool()) // will we send a new outstatement down the pipeline
-        val outStatementAtLayer = RegInit(VecInit(Seq.fill(params.nLayers+1)(0.U(log2Ceil(params.maxOutStatements+1).W))))
+
+        val readyNewGen = Wire(Bool()) // launch a new address through the pipeline
         val validAtLayer = RegInit(VecInit(Seq.fill(params.nLayers+1)(false.B)))
         val stallLayers = Wire(Vec(params.nLayers+1, Bool()))
-        val lastOutStmt = Wire(Bool())
         val toGen = RegInit(0.U(8.W))
         val sentForGen = RegInit(0.U(8.W))
         val tmpAddrReg = RegInit(0.U(io.reqIO.offsetAddrFromBase.bits.getWidth.W))
@@ -481,7 +500,8 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         unroll_unit.io.AddressIn.bits  := io.reqIO.offsetAddrFromBase.bits
         unroll_unit.io.AddressIn.valid := io.reqIO.offsetAddrFromBase.valid
         io.reqIO.offsetAddrFromBase.ready := unroll_unit.io.AddressIn.ready
-        unroll_unit.io.UnrolledInit.ready := !datapath_active && Mux(useDataDependency, io.prefetchIO.Injection.valid,true.B)
+        unroll_unit.io.UnrolledInit.ready := !datapath_active &&
+            (pendingIsComposed || !useDataDependency || io.prefetchIO.Injection.valid)
 
         when (unroll_unit.io.UnrolledInit.valid && !(!datapath_active && Mux(useDataDependency, io.prefetchIO.Injection.valid,true.B)))
         {
@@ -506,8 +526,17 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         //assert(shift_divider.io.remainder === 0.U)
 
         // if we pass in the last one for gen, we can take anbother
-        datapath_active := Mux(datapath_active, !(sentForGen === (toGen-1.U) && readyNewGen), unroll_unit.io.UnrolledInit.fire)  
-        readyNewGen := datapath_active && !stallLayers(0) && Mux(useDataDependency, io.prefetchIO.Injection.valid, true.B)
+        val lastLaunch = Mux(activeIsComposed, !remainingAfterLaunch.orR, sentForGen === (toGen-1.U))
+        datapath_active := Mux(datapath_active, !(lastLaunch && readyNewGen),
+            unroll_unit.io.UnrolledInit.fire && (!pendingIsComposed || composedDescriptorValid.asUInt.orR))
+        readyNewGen := datapath_active && !stallLayers(0) &&
+            (!activeIsComposed || remainingDescriptors.orR) && Mux(useDataDependency, io.prefetchIO.Injection.valid, true.B)
+        when (unroll_unit.io.UnrolledInit.fire) {
+            activeIsComposed := pendingIsComposed
+            remainingDescriptors := composedDescriptorValid.asUInt
+        }.elsewhen (readyNewGen && activeIsComposed) {
+            remainingDescriptors := remainingAfterLaunch
+        }
         sentForGen := Mux(datapath_active, sentForGen + readyNewGen, 0.U) // dataflow architecture should take input every time if not stalled
 
 
@@ -518,53 +547,6 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         for (i <- 1 until validAtLayer.length)
         {
             validAtLayer(i) := Mux(stallLayers(i), validAtLayer(i), validAtLayer(i-1))
-        }
-        
-
-        val outSel = Module(new OutSelector(params.nLoopRegs, params.maxOutStatements, maxOffsetBitWidth))
-        // shift in current outStatement
-        outStatementAtLayer := outSel.io.outStatement +: outStatementAtLayer.init
-
-
-        // increment currentOutStatement if it was used. If at the last one, go back to the first
-        
-
-
-
-        lastOutStmt := ((currentOutStatement + 1.U) % outStatementsPerCond) === 0.U
-        when (lastOutStmt && outStatementsPerCond =/= 0.U)
-        {
-         //   SynthesizePrintf("lastOutStmt! %d outStatementsPErCond %d, currentOutStatement %d, usedOut %d\n", lastOutStmt,  outStatementsPerCond, currentOutStatement, usedOutStatements)
-        }
-
-        outSel.io.usedOutStatements := usedOutStatements
-        outSel.io.outStatementsPerCond := outStatementsPerCond
-        outSel.io.loopIndices := LoopRegs
-        outSel.io.loopBounds := LoopIncRegs
-       // outSel.io.conditionedIndex2 := outSelCondIdx2
-       // outSel.io.conditionedIndex := outSelCondIdx
-        outSel.io.conditionedIndices := outSelCondIndices
-        outSel.io.condCode := outSelCondCode
-        outSel.io.outOffset := currentOutStatement
-
-
-        when(unroll_unit.io.UnrolledInit.fire)
-        {
-            currentOutStatement := unroll_unit.io.UnrolledInit.bits.OutStmtStart
-            //SynthesizePrintf("Using outstmt %d\n", currentOutStatement)
-        }
-        .elsewhen (readyNewGen) {
-            currentOutStatement := (currentOutStatement + 1.U) % outStatementsPerCond
-        }
-
-
-        when (readyNewGen)
-        {
-            //SynthesizePrintf("CurrentOutStatement %d, usedOutStatement %d OutputOutStatement %d\n", currentOutStatement, usedOutStatements, outSel.io.outStatement)
-            for (i <- 0 until params.nLoopRegs)
-            {
-               // SynthesizePrintf("loopReg(%d) %d\n", i.U, LoopRegs(i))
-            }
         }
         
 
@@ -583,7 +565,7 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         
         for (i <- 0 until params.nLayers+1)
         {
-            RoutingConfigOut(i) := RoutingConfig(outStatementAtLayer(i))(i)       
+            RoutingConfigOut(i) := RoutingConfig(0)(i)
         }
     
         unroll_unit.io.rstGlobal := false.B
@@ -595,8 +577,6 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
             // zero all routing config
             RoutingConfig.foreach(i => i.foreach(j => j.foreach(k => k.foreach(l => l := NULL_ROUTE.U))))// ignore value
             usedForLoops := 1.U
-            usedOutStatements := 1.U
-            nOutStatements := 1.U
 
             constArrayValues.foreach(i  => i.foreach(j => j := 0.U))
             constArrayIndexSelector.foreach(i => i := 0.U)
@@ -618,6 +598,9 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
 
             config_reset := false.B
             useDataDependency := false.B
+            activeIsComposed := false.B
+            remainingDescriptors := 0.U
+            datapath_active := false.B
             io.prefetchIO.rst := true.B
         }
 
@@ -629,10 +612,10 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         dpath.io.reset := config_reset
         dpath.io.ConstantRegsIn := ConstantRegs
         dpath.io.LoopIncRegsIn := LoopIncRegs
-        dpath.io.LoopRegsIn := LoopRegs
+        dpath.io.LoopRegsIn := generatedLoopIndices
         dpath.io.ConstantArrayRegIn := constArraySelected
         dpath.io.data_size := io.reqIO.data_size
-        dpath.io.dataDependentInjectionIn := DataDependentReg
+        dpath.io.dataDependentInjectionIn := Mux(activeIsComposed, io.prefetchIO.Injection.bits, DataDependentReg)
 
 
 
@@ -646,7 +629,7 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
             loopRegNext(i) := LoopRegs(i)
         }
         isIncLoopReg(0) := readyNewGen 
-        when (readyNewGen && lastOutStmt)
+        when (readyNewGen && !activeIsComposed)
         {
             loopRegNext(0) := Mux(LoopRegs(0) === LoopIncRegs(0) - 1.U, 0.U, LoopRegs(0)+1.U)
             LoopRegs(0) := loopRegNext(0)
@@ -700,7 +683,8 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         
 
 
-        val indexValue = Mux(datapath_active, valIdxNext, unroll_unit.io.UnrolledInit.bits.RegInitValues(initValueIdx))
+        val indexValue = Mux(datapath_active && activeIsComposed, generatedLoopIndices(metadataStreamIndex(0)),
+            Mux(datapath_active, valIdxNext, unroll_unit.io.UnrolledInit.bits.RegInitValues(initValueIdx)))
         
         //val indexValue = LoopRegs(metadataStreamIndex(0))
         val indexAddr = MuxLookup(io.reqIO.data_size, indexValue)(
@@ -730,7 +714,9 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         )
         io.prefetchIO.InjectionRequest.bits.InjectionReqNum :=  intraChunkReqNum //Mux(datapath_active, sentForGen+readyNewGen, 0.U) 
         io.prefetchIO.InjectionRequest.bits.RequestAddr := chunk //Mux(datapath_active, currentDatapathAddrReg, pendingDatapathAddrReg)
-        io.prefetchIO.InjectionRequest.valid := Mux(datapath_active, useDataDependency, useDataDependency && unroll_unit.io.UnrolledInit.valid)
+        io.prefetchIO.InjectionRequest.valid := useDataDependency && Mux(datapath_active,
+            !activeIsComposed || (remainingDescriptors.orR && !stallLayers(0)),
+            !pendingIsComposed && unroll_unit.io.UnrolledInit.valid)
         val primeDataDependency =
             !datapath_active &&
             unroll_unit.io.UnrolledInit.fire &&
@@ -772,7 +758,6 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
 
         io.reqIO.offset.valid := validAtLayer(validAtLayer.length-1) && !stallLayers(stallLayers.length-1) 
         io.reqIO.offset.bits := dpath.io.output
-        //io.reqIO.zero := zeroOutStatements(outStatementAtLayer(validAtLayer.length-1))
 
 
         /*
