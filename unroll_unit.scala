@@ -8,6 +8,7 @@ import chisel3.util._
 
 case class UnrolledInitBundle(params: AGUParams2, maxOffsetBitWidth: Int) extends Bundle
 {
+    val OutStmtStart = Output(Bool())
     val RegInitValues = Output(Vec(params.nLoopRegs, UInt(maxOffsetBitWidth.W)))
 }
 
@@ -18,6 +19,7 @@ case class UnrollUnitIO(params: AGUParams2, maxOffsetBitWidth: Int) extends Bund
     val nForLoopsActive = Input(UInt(log2Ceil(params.nLoopRegs).W))
     val MagicNumbers = Input(Vec(params.nLoopRegs, MagicNumber(params.bitwidth)))
     val DataSize = Input(UInt(8.W))
+    val TwoStatements = Input(Bool())
     val rstGlobal = Input(Bool())
 
     val UnrolledInit = Decoupled(new UnrolledInitBundle(params, maxOffsetBitWidth))
@@ -92,18 +94,20 @@ class UnrollUnit(params: AGUParams2, maxOffsetBitWidth: Int) extends Module
     */
     val last = (params.nLoopRegs - 1)
     val singleLoop = (io.nForLoopsActive === 1.U)
-    // With one statement, the innermost stride is one. Its index is the
-    // remaining position itself; hold it until the complete result is accepted.
+    // The final stride is one or two, so quotient/remainder need only a shift/bit.
     val innerInput = Mux(singleLoop, i_RegValue, UnrollSegments(last - 1).remainder)
     val innerInputValid = Mux(singleLoop, i_Reg, UnrollSegments(last - 1).index.valid)
     val innerIndex = Reg(UInt(maxOffsetBitWidth.W))
     val innerValid = RegInit(false.B)
+    val innerStatement = RegInit(false.B)
     when (innerInputValid && !innerValid) {
-        innerIndex := innerInput
+        innerIndex := Mux(io.TwoStatements, innerInput >> 1, innerInput)
+        innerStatement := io.TwoStatements && innerInput(0)
         innerValid := true.B
     }
     when (io.UnrolledInit.fire || io.rstGlobal) { innerValid := false.B }
     io.UnrolledInit.bits.RegInitValues(last) := innerIndex
+    io.UnrolledInit.bits.OutStmtStart := innerStatement
     IndicesValidOut(last) := innerValid
 
     val allLoopsUsed = (io.nForLoopsActive === params.nLoopRegs.U)

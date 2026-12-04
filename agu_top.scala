@@ -39,6 +39,7 @@ case class LayerConfig(
 
 case class AGUParams2
 (
+    maxOutStatements: Int = 2,
     val layerCfgs: Seq[LayerConfig] = Seq(
         LayerConfig(2,4,2,4),
         LayerConfig(2,2,1,4),
@@ -60,6 +61,7 @@ case class AGUParams2
     rme : RelMemParams = RelMemParams()
 ) {
     require(layerCfgs.length == nLayers+1)
+    require(maxOutStatements == 1 || maxOutStatements == 2)
 
     def GetTotalFuncUnitsLayer(layer: Int) : Int = {
         if (layer >=  nLayers)
@@ -154,6 +156,13 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
             General configuration 
         */
         val useDataDependency = RegInit(false.B)
+        val usedOutStatements = RegInit(1.U(2.W))
+        val outStatementsPerCond = RegInit(1.U(2.W))
+        val outSelCondCode = RegInit(0.U(4.W))
+        val outSelCondIndices = RegInit(VecInit(Seq.fill(params.nLoopRegs)(0.U(log2Ceil(params.nLoopRegs).W))))
+        val currentOutStatement = RegInit(false.B)
+        val twoStatements = outStatementsPerCond === 2.U
+        val previousStatementCount = RegNext(outStatementsPerCond, 1.U(2.W))
 
 
         val usedForLoops = RegInit(1.U(log2Ceil(params.nLoopRegs).W))
@@ -222,7 +231,7 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
             We can cut the size of this in half if we set width of each register to log2ceil(totalFucncUnits)
             I also believe we can cut maxVarOutputs to 2
         */
-        val RoutingConfig = RegInit(VecInit(Seq.tabulate(1) { _ =>
+        val RoutingConfig = RegInit(VecInit(Seq.tabulate(params.maxOutStatements) { _ =>
             VecInit(
                 Seq.tabulate(params.nLayers + 1) { layer =>
                 val nUnits = params.GetMaxFuncUnits()
@@ -270,16 +279,20 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         
         val bytesUsedRouting = bytesPerCell*RoutingConfig.length*(params.nLayers+1)*params.GetMaxFuncUnits()*params.maxVarOutputs
         val reg_reset = ((0xf00) -> Seq(RegField(1, config_reset, RegFieldDesc("reset", "reset"))))
-        val usedOutStatementsReg = ((0xf01) -> Seq(RegField.r(8, 1.U(8.W), RegFieldDesc("nOutStatements", "nOutStatements"))))
+        val usedOutStatementsReg = ((0xf01) -> Seq(if (params.maxOutStatements == 1)
+            RegField.r(8, 1.U(8.W)) else RegField(8, usedOutStatements, RegFieldDesc("nOutStatements", "nOutStatements"))))
         val usedForLoopsReg = ((0xf02) -> Seq(RegField(8, usedForLoops, RegFieldDesc("nForLoops", "nForLoops"))))
 
-        val outStatementsPerCondReg = ((0xf03) -> Seq(RegField.r(8, 1.U(8.W), RegFieldDesc("outStatementsPerCond", "outStatementsPerCond"))))
+        val outStatementsPerCondReg = ((0xf03) -> Seq(if (params.maxOutStatements == 1)
+            RegField.r(8, 1.U(8.W)) else RegField(8, outStatementsPerCond, RegFieldDesc("outStatementsPerCond", "outStatementsPerCond"))))
         
   
-        val outSelCondCodeReg = ((0xf04) -> Seq(RegField.r(8, 0.U(8.W), RegFieldDesc("outSelCondCode", "outSelCondCode"))))
+        val outSelCondCodeReg = ((0xf04) -> Seq(if (params.maxOutStatements == 1)
+            RegField.r(8, 0.U(8.W)) else RegField(8, outSelCondCode, RegFieldDesc("outSelCondCode", "outSelCondCode"))))
         for (i <- 0 until params.nLoopRegs)
         {
-            val outSelCondIdxReg = ((0xf05 + i) -> Seq(RegField(8)))
+            val outSelCondIdxReg = ((0xf05 + i) -> Seq(if (params.maxOutStatements == 1)
+                RegField(8) else RegField(8, outSelCondIndices(i), RegFieldDesc("outSelCondIdx", "outSelCondIdx"))))
             mmregBuf += outSelCondIdxReg
         }
 
@@ -310,7 +323,11 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         // Like the existing AGU registers, increment column zero is the innermost loop.
         val generatedLoopIndices = Wire(Vec(params.nLoopRegs, UInt(params.bitwidth.W)))
         val sparseCarry = Wire(Vec(params.nLoopRegs + 1, Bool()))
-        sparseCarry(0) := false.B
+        // For two outputs, row p stores loop increments for p/2. The low bit
+        // supplies the statement increment; crossing statement one carries into loop zero.
+        sparseCarry(0) := twoStatements && currentOutStatement && selectedPosition(0)
+        val generatedOutStatement = Mux(activeIsComposed,
+            twoStatements && (currentOutStatement ^ selectedPosition(0)), currentOutStatement)
         for (i <- 0 until params.nLoopRegs) {
             val sum = (LoopRegs(i) +& sparseLoopIncrements(selectedPosition)(i)) + sparseCarry(i)
             val wraps = sum >= LoopIncRegs(i)
@@ -336,7 +353,7 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
             --> we made a change here, haven't yet made sure it will work
         */
         val stride = RegInit(VecInit(Seq.fill(params.nLoopRegs)(0.U(32.W))))
-        stride(0) := 1.U
+        stride(0) := outStatementsPerCond
         for (i <- 1 until params.nLoopRegs)
         {
             stride(i) := stride(i-1) * LoopIncRegs(i-1)
@@ -344,6 +361,7 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
 
         
         val unroll_unit = Module(new UnrollUnit(params, maxOffsetBitWidth))
+        unroll_unit.io.TwoStatements := twoStatements
 
         /*
             Need to think if we want to do this the other way around/backwards (not that it matters for functionality)
@@ -371,6 +389,7 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
 
         when (unroll_unit.io.UnrolledInit.fire)
         {
+            currentOutStatement := unroll_unit.io.UnrolledInit.bits.OutStmtStart
             // we wire backwards
             for (i <- (params.nLoopRegs - 1) to 0 by -1)
             {
@@ -473,6 +492,7 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
 
         val readyNewGen = Wire(Bool()) // launch a new address through the pipeline
         val validAtLayer = RegInit(VecInit(Seq.fill(params.nLayers+1)(false.B)))
+        val outStatementAtLayer = RegInit(VecInit(Seq.fill(params.nLayers+1)(0.U(1.W))))
         val stallLayers = Wire(Vec(params.nLayers+1, Bool()))
         val toGen = RegInit(0.U(8.W))
         val sentForGen = RegInit(0.U(8.W))
@@ -538,6 +558,30 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
             remainingDescriptors := remainingAfterLaunch
         }
         sentForGen := Mux(datapath_active, sentForGen + readyNewGen, 0.U) // dataflow architecture should take input every time if not stalled
+        when (readyNewGen && !activeIsComposed) {
+            currentOutStatement := twoStatements && !currentOutStatement
+        }
+
+        val outSel = Module(new OutSelector(params.nLoopRegs, params.maxOutStatements, params.bitwidth))
+        outSel.io.usedOutStatements := usedOutStatements
+        outSel.io.outStatementsPerCond := outStatementsPerCond
+        outSel.io.loopIndices := generatedLoopIndices
+        outSel.io.loopBounds := LoopIncRegs
+        outSel.io.conditionedIndices := outSelCondIndices
+        outSel.io.condCode := outSelCondCode
+        outSel.io.outOffset := generatedOutStatement.asUInt
+        when (io.reqIO.offsetAddrFromBase.fire) {
+            assert(usedOutStatements >= 1.U && usedOutStatements <= params.maxOutStatements.U)
+            assert(outStatementsPerCond >= 1.U && outStatementsPerCond <= usedOutStatements)
+            assert(outSelCondCode === 0.U || (outStatementsPerCond === 1.U && usedOutStatements === 2.U),
+                "two banks allow either two unconditional outputs or one output per conditional branch")
+        }
+        when (readyNewGen) { assert(outSel.io.selectionValid, "invalid output-statement selection") }
+        // Tags follow the same per-layer enables as the data, including bubbles and stalls.
+        when (!stallLayers(0)) { outStatementAtLayer(0) := outSel.io.outStatement }
+        for (i <- 1 until outStatementAtLayer.length) {
+            when (!stallLayers(i)) { outStatementAtLayer(i) := outStatementAtLayer(i-1) }
+        }
 
 
         // shift in valid signal
@@ -565,10 +609,12 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         
         for (i <- 0 until params.nLayers+1)
         {
-            RoutingConfigOut(i) := RoutingConfig(0)(i)
+            RoutingConfigOut(i) := (if (params.maxOutStatements == 1) RoutingConfig(0)(i)
+                else RoutingConfig(outStatementAtLayer(i))(i))
         }
     
-        unroll_unit.io.rstGlobal := false.B
+        // Cached unroll quotients use strides scaled by the output count.
+        unroll_unit.io.rstGlobal := previousStatementCount =/= outStatementsPerCond
         io.prefetchIO.rst := false.B
 
         when (config_reset)
@@ -577,6 +623,11 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
             // zero all routing config
             RoutingConfig.foreach(i => i.foreach(j => j.foreach(k => k.foreach(l => l := NULL_ROUTE.U))))// ignore value
             usedForLoops := 1.U
+            usedOutStatements := 1.U
+            outStatementsPerCond := 1.U
+            outSelCondCode := 0.U
+            outSelCondIndices.foreach(_ := 0.U)
+            currentOutStatement := false.B
 
             constArrayValues.foreach(i  => i.foreach(j => j := 0.U))
             constArrayIndexSelector.foreach(i => i := 0.U)
@@ -628,8 +679,9 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
         for (i <- 0 until params.nLoopRegs) {
             loopRegNext(i) := LoopRegs(i)
         }
-        isIncLoopReg(0) := readyNewGen 
-        when (readyNewGen && !activeIsComposed)
+        val lastStatementInIteration = !twoStatements || currentOutStatement
+        isIncLoopReg(0) := readyNewGen && lastStatementInIteration
+        when (readyNewGen && !activeIsComposed && lastStatementInIteration)
         {
             loopRegNext(0) := Mux(LoopRegs(0) === LoopIncRegs(0) - 1.U, 0.U, LoopRegs(0)+1.U)
             LoopRegs(0) := loopRegNext(0)
@@ -677,8 +729,9 @@ class AGUTop(params : AGUParams2, config: Int = 0, maxOffsetBitWidth : Int)(impl
             Mux(i.U < metadataStreamIndex(0), cond, true.B)
         }.reduce(_ && _)
 
-        val valIdxNext = Mux(isFirst, Mux(incCheck(0), 0.U, LoopRegs(0)+1.U), 
-            Mux(allInnerWrapped, Mux(incCheck(metadataStreamIndex(0)), 0.U, LoopRegs(metadataStreamIndex(0))+1.U), LoopRegs(metadataStreamIndex(0))))
+        val valIdxNext = Mux(!lastStatementInIteration, LoopRegs(metadataStreamIndex(0)),
+            Mux(isFirst, Mux(incCheck(0), 0.U, LoopRegs(0)+1.U),
+                Mux(allInnerWrapped, Mux(incCheck(metadataStreamIndex(0)), 0.U, LoopRegs(metadataStreamIndex(0))+1.U), LoopRegs(metadataStreamIndex(0)))))
 
         
 
